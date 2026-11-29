@@ -6170,12 +6170,54 @@ window.Bubbles.PT = {" (copy)":" (cópia)"," (edited)":" (editado)"," and a shor
     var a = [scr.w, scr.h], b = [Math.round(scr.w * scr.dpr), Math.round(scr.h * scr.dpr)];
     return a[0] === b[0] && a[1] === b[1] ? [a] : [b, a];
   }
+  var SCALES = [1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3];
+  function sizesFor(scr) {
+    /* the sizes in real pixels this browser's monitor may have: as the browser says it, then at the usual Windows
+       scales - a page zoomed in or out changes the browser's figure (its zoom counts in devicePixelRatio) */
+    var out = sizesOf(scr);
+    SCALES.forEach(function (s) {
+      var z = [Math.round(scr.w * s), Math.round(scr.h * s)];
+      if (!out.some(function (o) { return o[0] === z[0] && o[1] === z[1]; })) { out.push(z); }
+    });
+    return out;
+  }
   function judge(w, h2, scr) {           // is the print this whole monitor ("full"), bigger ("more") or a cut ("part")?
     var near = function (a, b) { return Math.abs(a - b) <= 2; }, sizes = sizesOf(scr);
     for (var i = 0; i < sizes.length; i++) { if (near(w, sizes[i][0]) && near(h2, sizes[i][1])) { return "full"; } }
-    var big = sizes[0];
-    if (w >= big[0] - 2 && h2 >= big[1] - 2 && (w > big[0] + 2 || h2 > big[1] + 2)) { return "more"; }
+    var bigger = function (s) { return w >= s[0] - 2 && h2 >= s[1] - 2 && (w > s[0] + 2 || h2 > s[1] + 2); };
+    if (bigger(sizes[0])) { return "more"; }
+    // a page zoomed in makes the browser's figure too big: a print of several monitors is still half again as
+    // wide (or as tall) as one monitor at a usual scale
+    if (sizesFor(scr).some(function (s) { return bigger(s) && (w >= s[0] * 1.5 || h2 >= s[1] * 1.5); })) { return "more"; }
     return "part";
+  }
+  function clearParts(px, w, h2) {
+    /* the monitors of a print whose "no monitor here" is see-through (Windows 11's Snipping Tool leaves it
+       transparent; the old Print Screen painted it black): the opaque rectangles - side by side or one over the
+       other, of any size and height. Exact, whatever the screens show and whatever monitor this browser is on.
+       [] when nothing in the print is see-through. px: the RGBA bytes of the print. */
+    var i, any = false;
+    for (i = 3; i < px.length; i += 4) { if (px[i] < 16) { any = true; break; } }
+    if (!any) { return []; }
+    function groups(byColumns) {         // columns (or rows) grouped by where their opaque run starts and ends
+      var n = byColumns ? w : h2, m = byColumns ? h2 : w, out = [], cur = null;
+      var clear = byColumns ? function (a, b) { return px[(b * w + a) * 4 + 3] < 16; } : function (a, b) { return px[(a * w + b) * 4 + 3] < 16; };
+      for (var a = 0; a < n; a++) {
+        var s = 0, e = m - 1;
+        while (s < m && clear(a, s)) { s++; }
+        if (s === m) { cur = null; continue; }           // nothing at all here: a gap between monitors
+        while (clear(a, e)) { e--; }
+        for (var b = s; b <= e; b++) { if (clear(a, b)) { return null; } }      // see-through in the middle: they don't go this way
+        if (cur && cur.s === s && cur.e === e && cur.end === a) { cur.end = a + 1; }
+        else { cur = { from: a, end: a + 1, s: s, e: e }; out.push(cur); }
+      }
+      return out.filter(function (g) { return g.end - g.from >= 16; }).map(function (g) {     // (slivers: edges of a blurred picture)
+        return byColumns ? { x: g.from, y: g.s, w: g.end - g.from, h: g.e - g.s + 1 } : { x: g.s, y: g.from, w: g.e - g.s + 1, h: g.end - g.from };
+      });
+    }
+    var best = null;
+    [groups(true), groups(false)].forEach(function (g) { if (g && g.length > 1 && (!best || g.length < best.length)) { best = g; } });
+    return best ? best.sort(function (m, n) { return (m.x - n.x) || (m.y - n.y); }) : [];
   }
   function monitorsOf(w, h2, sizes, filler) {
     /* the monitors inside a print that holds more than one, side by side or one over the other. Windows joins
@@ -6196,13 +6238,13 @@ window.Bubbles.PT = {" (copy)":" (cópia)"," (edited)":" (editado)"," and a shor
           return { a: a0, len: a1 - a0, c: t, clen: C - t - b };
         };
         var solid = function (a0) {      // does a whole monitor of that size start here?
-          var r = band(a0, a0 + p);
+          var r = band(a0, a0 + p), agree = 0;
           if (!r || r.clen !== q) { return null; }
-          for (var k = 0; k < 4; k++) {
+          for (var k = 0; k < 4; k++) {   // (most of its quarters too: a dark game can have black edges in one or two)
             var s = band(a0 + Math.floor(p * k / 4), a0 + Math.floor(p * (k + 1) / 4));
-            if (!s || s.clen !== q || s.c !== r.c) { return null; }
+            if (s && s.clen === q && s.c === r.c) { agree += 1; }
           }
-          return r;
+          return agree >= 2 ? r : null;
         };
         var first = solid(0), last = L - p >= (first ? p : 0) ? solid(L - p) : null, found = [];
         if (first) { found.push(first); }
@@ -6217,19 +6259,29 @@ window.Bubbles.PT = {" (copy)":" (cópia)"," (edited)":" (editado)"," and a shor
     }
     return [];
   }
-  function findMonitors(source, w, h2) {
+  function findMonitors(source, w, h2, bySize) {
+    /* the monitors in a print: by what is see-through in it (exact), or else - bySize: the print is bigger than
+       this browser's monitor - by the black Windows paints where there is no monitor */
     try {
       var c = document.createElement("canvas");
       c.width = w; c.height = h2;
       var g = c.getContext("2d", { willReadFrequently: true });
       g.drawImage(source, 0, 0);
-      var black = function (a0, a1, pos, flat) {
-        var d = flat ? g.getImageData(a0, pos, a1 - a0, 1).data : g.getImageData(pos, a0, 1, a1 - a0).data;
-        for (var i = 0; i < d.length; i += 4) { if (d[i] || d[i + 1] || d[i + 2]) { return false; } }
+      var px = g.getImageData(0, 0, w, h2).data, parts = clearParts(px, w, h2);
+      if (parts.length > 1 || !bySize) { return parts.length > 1 ? parts : []; }
+      var black = function (a0, a1, pos, flat) {        // (see-through counts as black: its colour reads 0)
+        for (var k = a0; k < a1; k++) {
+          var i = (flat ? pos * w + k : k * w + pos) * 4;
+          if (px[i] || px[i + 1] || px[i + 2]) { return false; }
+        }
         return true;
       };
-      return monitorsOf(w, h2, sizesOf(screenInfo()), black);
+      return monitorsOf(w, h2, sizesFor(screenInfo()), black);
     } catch (e) { return []; }
+  }
+  function readPrint(source, w, h2) {    // what a print is ("full" / "more" / "part") and the monitors in it
+    var kind = judge(w, h2, screenInfo()), rects = findMonitors(source, w, h2, kind === "more");
+    return { kind: rects.length > 1 ? "more" : kind, rects: rects };
   }
   function remembered(w, h2, rects) {    // the monitor chosen last time for a print of this size
     var k = U.settings.monitor;
@@ -6322,8 +6374,8 @@ window.Bubbles.PT = {" (copy)":" (cópia)"," (edited)":" (editado)"," and a shor
       function load(blob) {
         var url = URL.createObjectURL(blob), img = new Image();
         img.onload = function () {
-          var w = img.naturalWidth, h2 = img.naturalHeight, kind = judge(w, h2, screenInfo());
-          shot = { source: img, w: w, h: h2, rects: kind === "more" ? findMonitors(img, w, h2) : [], crop: null, canvas: null, kind: kind };
+          var w = img.naturalWidth, h2 = img.naturalHeight, read = readPrint(img, w, h2);
+          shot = { source: img, w: w, h: h2, rects: read.rects, crop: null, canvas: null, kind: read.kind };
           var kept = remembered(w, h2, shot.rects);
           if (kept) { shot.crop = kept; }
           arrived();
@@ -6510,10 +6562,9 @@ window.Bubbles.PT = {" (copy)":" (cópia)"," (edited)":" (editado)"," and a shor
     return new Promise(function (resolve) {
       var img = new Image();
       img.onload = function () {
-        var w = img.naturalWidth, h2 = img.naturalHeight, kind = judge(w, h2, screenInfo());
-        var rects = kind === "more" ? findMonitors(img, w, h2) : [];
+        var w = img.naturalWidth, h2 = img.naturalHeight, read = readPrint(img, w, h2), rects = read.rects;
         var crop = rects.length > 1 ? remembered(w, h2, rects) : null;
-        shot = { source: img, w: w, h: h2, rects: crop ? rects : [], crop: crop, canvas: null, kind: kind };
+        shot = { source: img, w: w, h: h2, rects: crop ? rects : [], crop: crop, canvas: null, kind: read.kind };
         resolve(lastPicture());
       };
       img.onerror = function () { resolve(null); };
@@ -6522,7 +6573,8 @@ window.Bubbles.PT = {" (copy)":" (cópia)"," (edited)":" (editado)"," and a shor
   }
 
   window.addEventListener("pagehide", stopCapture);
-  B.picker = { pick: pick, lastPicture: lastPicture, takePicture: takePicture, monitorsOf: monitorsOf, judge: judge, sizesOf: sizesOf, toImage: toImage, canCapture: canCapture, stopCapture: stopCapture };
+  B.picker = { pick: pick, lastPicture: lastPicture, takePicture: takePicture, monitorsOf: monitorsOf, clearParts: clearParts, judge: judge, sizesOf: sizesOf,
+               sizesFor: sizesFor, readPrint: readPrint, toImage: toImage, canCapture: canCapture, stopCapture: stopCapture };
 })(window.Bubbles);
 
 /* stage.js - the stage: a macro drawn as bubbles that can be picked up and moved.
